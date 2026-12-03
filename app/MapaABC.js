@@ -1963,6 +1963,9 @@ export default function MapaABC() {
     // Indica se o botão "Pesquisar rota" está resolvendo endereços digitados.
     const [buscandoRota, setBuscandoRota] = useState(false);
 
+    // Indica se a primeira leitura dos alertas no Supabase ainda está em andamento.
+    const [carregandoAlertas, setCarregandoAlertas] = useState(true);
+
     // Controla a etapa atual da interface.
     // Os valores possíveis são: busca, itinerário e navegando.
     const [fase, setFase] = useState('busca');
@@ -2809,8 +2812,10 @@ export default function MapaABC() {
 
         // ───────────────────────── SINCRONIZAÇÃO EM TEMPO REAL + POLLING ─────────────────────────
 
-        // Carregamento inicial imediato de zonas de risco e reportes comunitários.
-        sincronizarAlertasRef.current?.({ motivo: 'inicial' });
+        // Carregamento inicial imediato de zonas de risco e reportes comunitários
+        // (chama a função diretamente para não depender da ordem de execução dos useEffects).
+        sincronizarAlertasRef.current = sincronizarAlertasMapa;
+        sincronizarAlertasMapa({ motivo: 'inicial' });
 
         // Escuta alterações em tempo real via WebSocket (Supabase Realtime) nas duas tabelas.
         const canalAlertas = supabase
@@ -3264,6 +3269,7 @@ export default function MapaABC() {
             }
         } finally {
             sincronizandoAlertasRef.current = false;
+            setCarregandoAlertas(false);
 
             if (syncPendenteRef.current && mapRef.current) {
                 syncPendenteRef.current = false;
@@ -5179,6 +5185,14 @@ export default function MapaABC() {
                     {anuncioAcessivel}
                 </div>
 
+                {/* Indicador discreto durante a carga inicial dos alertas no banco. */}
+                {carregandoAlertas && (
+                    <div className="mabc-sync-badge" role="status" aria-live="polite">
+                        <span className="mabc-sync-dot" aria-hidden="true" />
+                        Sincronizando alertas…
+                    </div>
+                )}
+
                 {/* Banner dinâmico exibido quando um novo alerta recalcula a rota ao vivo. */}
                 {avisoTempoReal && !emPerigo && (
                     <div
@@ -6438,6 +6452,39 @@ const CSS = `
     clip: rect(0, 0, 0, 0);
     white-space: nowrap;
     border: 0;
+}
+
+/* Selo discreto exibido durante a carga inicial dos alertas. */
+.mabc-sync-badge {
+    position: absolute;
+    bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 940;
+
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--mc-marinho);
+
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(61, 139, 217, 0.28);
+    border-radius: 999px;
+    box-shadow: 0 4px 14px rgba(11, 37, 69, 0.16);
+    pointer-events: none;
+}
+
+.mabc-sync-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--mc-azul);
+    animation: mabc-pulso 1.2s ease-out infinite;
 }
 
 /* Banner de recálculo automático quando novos alertas surgem ao vivo. */
