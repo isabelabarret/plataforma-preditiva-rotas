@@ -1,0 +1,8 @@
+[build]
+  command = "npm run build"
+
+[build.environment]
+  NODE_VERSION = "22"
+  # Chaves NEXT_PUBLIC_* são públicas por design no bundle cliente do Next.js;
+  # SUPABASE_SERVICE_ROLE_KEY permanece protegida pelo scanner de segredos.
+  SECRETS_SCAN_OMIT_KEYS = "NEXT_PUBLIC_SUPABASE_URL,NEXT_PUBLIC_SUPABASE_ANON_KEY"
