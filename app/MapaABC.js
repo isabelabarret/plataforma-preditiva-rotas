@@ -32,17 +32,12 @@ const ENDERECOS_API_URL = '/api/enderecos';
 // Define o raio de 150 metros utilizado para identificar zonas de risco.
 const RAIO_RISCO_M = 150;
 
-// Define o deslocamento utilizado para calcular uma posição alternativa
-// quando é necessário evitar uma região de risco.
-const OFFSET_FUGA = 0.003;
-
-// Direções alternativas de contorno para escapar de zonas alagadas ou interditadas.
-const VETORES_FUGA = [
-    [OFFSET_FUGA, OFFSET_FUGA],
-    [-OFFSET_FUGA, -OFFSET_FUGA],
-    [OFFSET_FUGA, -OFFSET_FUGA],
-    [-OFFSET_FUGA, OFFSET_FUGA]
-];
+// Raios progressivos (em metros) para gerar pontos de desvio ao redor de bloqueios:
+// Nível 1: contornos locais (~450 m e ~950 m)
+// Nível 2: contornos de corredor inteiro (~1,7 km e ~3 km)
+const RAIOS_FUGA_CURTOS_M = [450, 950];
+const RAIOS_FUGA_LONGOS_M = [1700, 3000];
+const RAIOS_FUGA_COMPOSTO_M = [650, 1500];
 
 // Intervalo de verificação periódica (fallback caso o Realtime WebSocket não esteja ativo).
 const INTERVALO_POLLING_ALERTAS_MS = 20000;
@@ -372,6 +367,212 @@ function projetarNoSegmento(p, a, b) {
 // Reutiliza a função projetarNoSegmento para evitar repetir os cálculos.
 function distanciaPontoSegmentoM(p, a, b) {
     return projetarNoSegmento(p, a, b).distanciaM;
+}
+
+
+// Verifica se um ponto candidato a desvio já cai dentro de alguma zona de risco.
+function pontoEmZonaRisco(ponto, zonas) {
+    const margem = RAIO_RISCO_M * 1.15;
+    for (const zona of zonas) {
+        const d = distanciaPontoSegmentoM(
+            { lat: zona.lat, lng: zona.lng },
+            ponto,
+            ponto
+        );
+        if (d <= margem) return true;
+    }
+    return false;
+}
+
+// Desloca uma coordenada em metros (dx = leste, dy = norte) retornando um L.latLng.
+function deslocarPontoM(base, dxM, dyM) {
+    const kLat = 111320;
+    const kLng = 111320 * Math.cos((base.lat * Math.PI) / 180);
+    return L.latLng(
+        base.lat + dyM / kLat,
+        base.lng + dxM / kLng
+    );
+}
+
+// Calcula a projeção escalar (0..1) de um ponto ao longo do eixo início -> fim.
+// Usado para ordenar waypoints em desvios compostos sem fazer zigue-zague.
+function progressoNoEixo(ponto, inicio, fim) {
+    const kLat = 111320;
+    const kLng = 111320 * Math.cos((inicio.lat * Math.PI) / 180);
+    const vx = (fim.lng - inicio.lng) * kLng;
+    const vy = (fim.lat - inicio.lat) * kLat;
+    const len2 = vx * vx + vy * vy;
+    if (!len2) return 0;
+    const px = (ponto.lng - inicio.lng) * kLng;
+    const py = (ponto.lat - inicio.lat) * kLat;
+    return (px * vx + py * vy) / len2;
+}
+
+// Gera pontos de fuga perpendiculares (e opcionais diagonais/ponto médio) em relação ao eixo origem -> destino,
+// descartando pontos que cairiam dentro de outra zona de risco.
+function gerarPontosFuga(alvo, zona, raiosM, { incluirDiagonais = false, incluirPontoMedio = false } = {}, zonas = []) {
+    const kLat = 111320;
+    const kLng = 111320 * Math.cos((zona.lat * Math.PI) / 180);
+
+    let vx = (alvo.fim.lng - alvo.inicio.lng) * kLng;
+    let vy = (alvo.fim.lat - alvo.inicio.lat) * kLat;
+    const norm = Math.hypot(vx, vy);
+
+    // Vetor unitário ao longo da rota e vetor perpendicular (esquerda/direita do bloqueio).
+    if (norm > 1) {
+        vx /= norm;
+        vy /= norm;
+    } else {
+        vx = 1;
+        vy = 0;
+    }
+
+    const px = -vy;
+    const py = vx;
+
+    const candidatos = [];
+
+    for (const r of raiosM) {
+        candidatos.push(deslocarPontoM(zona, px * r, py * r));
+        candidatos.push(deslocarPontoM(zona, -px * r, -py * r));
+    }
+
+    if (incluirDiagonais && raiosM.length > 0) {
+        const rDiag = raiosM[0] * 1.25;
+        const c = Math.SQRT1_2;
+        // Desvios ligeiramente à frente/atrás da zona nas duas laterais.
+        candidatos.push(deslocarPontoM(zona, (px + vx) * c * rDiag, (py + vy) * c * rDiag));
+        candidatos.push(deslocarPontoM(zona, (-px + vx) * c * rDiag, (-py + vy) * c * rDiag));
+    }
+
+    if (incluirPontoMedio && raiosM.length > 0) {
+        const meio = {
+            lat: (alvo.inicio.lat + alvo.fim.lat) / 2,
+            lng: (alvo.inicio.lng + alvo.fim.lng) / 2
+        };
+        const rMeio = raiosM[0];
+        candidatos.push(deslocarPontoM(meio, px * rMeio, py * rMeio));
+        candidatos.push(deslocarPontoM(meio, -px * rMeio, -py * rMeio));
+    }
+
+    return candidatos.filter((pt) => !pontoEmZonaRisco(pt, zonas));
+}
+
+// Identifica se duas zonas representam o mesmo ponto de risco.
+function mesmaZona(a, b) {
+    if (!a || !b) return false;
+    return Math.abs(a.lat - b.lat) < 1e-5 && Math.abs(a.lng - b.lng) < 1e-5;
+}
+
+// Busca desvios seguros em 3 níveis progressivos:
+// 1) Contorno próximo perpendicular + diagonal (em paralelo)
+// 2) Contorno amplo de corredor inteiro (em paralelo, se o nível 1 não achar)
+// 3) Desvio composto com 2 waypoints quando o desvio da zona 1 encontra uma zona 2
+async function buscarDesviosSeguros(router, alvo, zona, zonas) {
+    const seguros = [];
+    const parciais = [];
+
+    const testarLote = async (loteWaypoints) => {
+        if (!loteWaypoints.length) return;
+
+        const resultados = await Promise.allSettled(
+            loteWaypoints.map((item) =>
+                rotearViaRouter(router, item.waypoints, { semAlternativas: true })
+                    .then((rotas) => ({ item, nova: rotas?.[0] || null }))
+            )
+        );
+
+        for (const res of resultados) {
+            if (res.status !== 'fulfilled' || !res.value?.nova) continue;
+
+            const { item, nova } = res.value;
+            const colisao = encontrarColisao(nova.coordinates, zonas);
+
+            if (!colisao) {
+                seguros.push(nova);
+            } else if (!mesmaZona(colisao, zona)) {
+                // Conseguiu escapar da zona original, mas encontrou outra zona adiante.
+                parciais.push({
+                    fuga1: item.fuga1,
+                    zona2: colisao,
+                    tempo: nova.summary?.totalTime ?? Infinity
+                });
+            }
+        }
+    };
+
+    // Nível 1: desvios próximos (450m e 950m) perpendiculares + 2 diagonais à frente.
+    const ptsNivel1 = gerarPontosFuga(
+        alvo,
+        zona,
+        RAIOS_FUGA_CURTOS_M,
+        { incluirDiagonais: true },
+        zonas
+    );
+    await testarLote(
+        ptsNivel1.map((fuga1) => ({
+            fuga1,
+            waypoints: [alvo.inicio, fuga1, alvo.fim]
+        }))
+    );
+
+    if (seguros.length > 0) return seguros;
+
+    // Nível 2: desvios amplos (1,7 km e 3 km) + ponto médio para escapar de corredores inteiros alagados.
+    const ptsNivel2 = gerarPontosFuga(
+        alvo,
+        zona,
+        RAIOS_FUGA_LONGOS_M,
+        { incluirPontoMedio: true },
+        zonas
+    );
+    await testarLote(
+        ptsNivel2.map((fuga1) => ({
+            fuga1,
+            waypoints: [alvo.inicio, fuga1, alvo.fim]
+        }))
+    );
+
+    if (seguros.length > 0) return seguros;
+
+    // Nível 3: desvio composto com 2 waypoints (escapa da zona 1 e também contorna a zona 2).
+    if (parciais.length > 0) {
+        parciais.sort((a, b) => a.tempo - b.tempo);
+
+        const loteComposto = [];
+        const zonas2Vistas = new Set();
+
+        for (const p of parciais) {
+            const chaveZ2 = `${p.zona2.lat.toFixed(4)},${p.zona2.lng.toFixed(4)}`;
+            if (zonas2Vistas.has(chaveZ2)) continue;
+            zonas2Vistas.add(chaveZ2);
+
+            const ptsZ2 = gerarPontosFuga(
+                alvo,
+                p.zona2,
+                RAIOS_FUGA_COMPOSTO_M,
+                {},
+                zonas
+            );
+
+            for (const fuga2 of ptsZ2) {
+                const t1 = progressoNoEixo(p.fuga1, alvo.inicio, alvo.fim);
+                const t2 = progressoNoEixo(fuga2, alvo.inicio, alvo.fim);
+                const ordem = t1 <= t2 ? [p.fuga1, fuga2] : [fuga2, p.fuga1];
+
+                loteComposto.push({
+                    fuga1: p.fuga1,
+                    waypoints: [alvo.inicio, ordem[0], ordem[1], alvo.fim]
+                });
+            }
+
+            if (zonas2Vistas.size >= 2) break;
+        }
+
+        await testarLote(loteComposto.slice(0, 8));
+    }
+
+    return seguros;
 }
 
 
@@ -2250,8 +2451,23 @@ export default function MapaABC() {
 
         // ───────────────────────── ANÁLISE DE CADA ALTERNATIVA ─────────────────────────
 
+        // Evita recalcular desvios duplicados quando várias alternativas do OSRM
+        // colidem exatamente com a mesma zona de risco.
+        const promessasPorZona = new Map();
+
+        const obterDesviosParaZona = (zona) => {
+            const chave = `${zona.lat.toFixed(4)},${zona.lng.toFixed(4)}`;
+            if (!promessasPorZona.has(chave)) {
+                promessasPorZona.set(
+                    chave,
+                    buscarDesviosSeguros(router, alvo, zona, zonas)
+                );
+            }
+            return promessasPorZona.get(chave);
+        };
+
         // Analisa as rotas em paralelo para reduzir o tempo de processamento.
-        const resolvidas = await Promise.all(
+        const gruposResolvidos = await Promise.all(
 
             // Limita a análise à quantidade máxima de rotas configurada.
             rotasOSRM.slice(0, MAX_ROTAS).map(async (rota) => {
@@ -2264,68 +2480,36 @@ export default function MapaABC() {
 
                 // Quando não existe colisão, mantém a rota original.
                 if (!zona) {
-                    return {
+                    return [{
                         rota,
                         desviada: false,
                         bloqueada: false
-                    };
+                    }];
                 }
 
-                // Tenta contornar a zona de risco testando múltiplos quadrantes de fuga
-                // em paralelo para escapar rapidamente de zonas do CEMADEN e reportes comunitários.
-                const tentativas = await Promise.allSettled(
-                    VETORES_FUGA.map(([dLat, dLng]) => {
-                        const fuga = L.latLng(
-                            zona.lat + dLat,
-                            zona.lng + dLng
-                        );
-
-                        return rotearViaRouter(
-                            router,
-                            [alvo.inicio, fuga, alvo.fim],
-                            { semAlternativas: true }
-                        );
-                    })
-                );
-
-                const desviosSeguros = [];
-
-                for (const res of tentativas) {
-                    if (res.status !== 'fulfilled') continue;
-
-                    const nova = res.value?.[0];
-
-                    if (
-                        nova &&
-                        !encontrarColisao(nova.coordinates, zonas)
-                    ) {
-                        desviosSeguros.push(nova);
-                    }
-                }
+                // Tenta contornar a zona de risco com busca progressiva
+                // (contorno próximo, contorno amplo de corredor e desvio composto em 2 etapas).
+                const desviosSeguros = await obterDesviosParaZona(zona);
 
                 if (desviosSeguros.length > 0) {
-                    desviosSeguros.sort(
-                        (a, b) =>
-                            (a.summary?.totalTime ?? Infinity) -
-                            (b.summary?.totalTime ?? Infinity)
-                    );
-
-                    return {
-                        rota: desviosSeguros[0],
+                    return desviosSeguros.map((nova) => ({
+                        rota: nova,
                         desviada: true,
                         bloqueada: false
-                    };
+                    }));
                 }
 
                 // Se não foi possível encontrar um desvio seguro,
                 // identifica a rota como bloqueada.
-                return {
+                return [{
                     rota,
                     desviada: true,
                     bloqueada: true
-                };
+                }];
             })
         );
+
+        const resolvidas = gruposResolvidos.flat();
 
 
         // ───────────────────────── VALIDAÇÃO DAS RESPOSTAS ─────────────────────────
@@ -2395,9 +2579,12 @@ export default function MapaABC() {
 
         // ───────────────────────── ORDENAÇÃO DAS ALTERNATIVAS ─────────────────────────
 
-        // Organiza as rotas em ordem crescente de tempo estimado.
-        // Assim, as opções mais rápidas aparecem primeiro.
+        // Organiza as rotas em ordem crescente de tempo estimado
+        // e limita à quantidade máxima exibida na interface.
         lista.sort((a, b) => a.tempo - b.tempo);
+        if (lista.length > MAX_ROTAS) {
+            lista.length = MAX_ROTAS;
+        }
 
         // Atribui um identificador único para cada rota organizada.
         lista.forEach((c, i) => {
