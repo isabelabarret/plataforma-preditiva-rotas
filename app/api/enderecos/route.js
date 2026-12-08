@@ -1,6 +1,16 @@
 import { NextResponse } from 'next/server';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+// Evita que o CDN da Netlify (que por padrão varia só por __nextDataReq/_rsc)
+// entregue o cache de uma busca (?q=A) para outra busca (?q=B).
+// O cache já é feito por chave exata no cliente e em memória nesta função.
+const NO_CDN_CACHE_HEADERS = {
+    'Cache-Control': 'private, no-store, max-age=0',
+    'CDN-Cache-Control': 'no-store',
+    'Netlify-CDN-Cache-Control': 'no-store'
+};
 
 // Centro e área de abrangência da região do ABC Paulista.
 const CENTRO_ABC = { lat: -23.6552, lng: -46.5276 };
@@ -265,7 +275,7 @@ export async function GET(request) {
     if (!magicKey && termo.length < 2) {
         return NextResponse.json(
             resolve ? { item: null } : { sugestoes: [] },
-            { status: 200 }
+            { status: 200, headers: NO_CDN_CACHE_HEADERS }
         );
     }
 
@@ -277,7 +287,7 @@ export async function GET(request) {
     if (emCache) {
         return NextResponse.json(emCache, {
             headers: {
-                'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=86400',
+                ...NO_CDN_CACHE_HEADERS,
                 'X-Geocode-Cache': 'HIT'
             }
         });
@@ -319,11 +329,7 @@ export async function GET(request) {
         if (item) gravarCache(chaveCache, payload);
 
         return NextResponse.json(payload, {
-            headers: {
-                'Cache-Control': item
-                    ? 'public, s-maxage=3600, stale-while-revalidate=86400'
-                    : 'no-store'
-            }
+            headers: NO_CDN_CACHE_HEADERS
         });
     }
 
@@ -357,10 +363,6 @@ export async function GET(request) {
     }
 
     return NextResponse.json(payload, {
-        headers: {
-            'Cache-Control': sugestoes.length > 0
-                ? 'public, s-maxage=3600, stale-while-revalidate=86400'
-                : 'no-store'
-        }
+        headers: NO_CDN_CACHE_HEADERS
     });
 }
