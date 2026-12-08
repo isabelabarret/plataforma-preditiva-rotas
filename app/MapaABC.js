@@ -26,13 +26,8 @@ import { supabase } from './supabase';
 // Define as coordenadas geográficas do centro da região do ABC Paulista.
 const CENTRO_ABC = { lat: -23.6552, lng: -46.5276 };
 
-// Define os limites geográficos da área de pesquisa.
-// A ordem dos valores é: longitude mínima, latitude mínima,
-// longitude máxima e latitude máxima.
-const BBOX_ABC = '-46.75,-23.95,-46.30,-23.50';
-
-// Endereço da API Photon, utilizada para pesquisar locais e endereços.
-const PHOTON_URL = 'https://photon.komoot.io/api/';
+// Endpoint interno de busca/resolução de endereços (ArcGIS + fallback Nominatim com cache).
+const ENDERECOS_API_URL = '/api/enderecos';
 
 // Define o raio de 150 metros utilizado para identificar zonas de risco.
 const RAIO_RISCO_M = 150;
@@ -68,7 +63,7 @@ function lerBuscaSalva() {
 
 // Define o intervalo de espera antes de executar uma pesquisa.
 // Esse tempo evita várias requisições enquanto o usuário está digitando.
-const DEBOUNCE_MS = 350;
+const DEBOUNCE_MS = 200;
 
 // Determina a quantidade mínima de caracteres necessária para iniciar uma pesquisa.
 const MIN_CHARS = 3;
@@ -1028,55 +1023,6 @@ function mensagemErroGPS(err) {
 
 // ───────────────────────── UTILITÁRIOS DE TEXTO ─────────────────────────
 
-// Organiza os dados recebidos da API Photon para apresentar
-// sugestões de endereços no campo de pesquisa.
-function formatarSugestao(feature) {
-
-    // Recupera as propriedades do local encontrado.
-    // Caso não existam, utiliza um objeto vazio.
-    const p = feature.properties || {};
-
-    // Recupera as coordenadas geográficas do resultado.
-    // A API fornece primeiro a longitude e depois a latitude.
-    const [lng, lat] = feature.geometry.coordinates;
-
-    // Junta o nome da rua e o número do imóvel, quando disponíveis.
-    const rua = [p.street, p.housenumber].filter(Boolean).join(', ');
-
-    // Define o título principal da sugestão.
-    // Utiliza o nome do local, endereço, bairro ou cidade,
-    // seguindo essa ordem de prioridade.
-    const titulo = p.name || rua || p.district || p.city || 'Local sem nome';
-
-    // Monta as informações complementares da sugestão,
-    // separando o nome da rua, bairro e cidade.
-    const detalhes = [
-        p.name ? rua : null,
-        p.district,
-        p.city
-    ].filter(Boolean).join(' · ');
-
-    // Retorna um objeto padronizado com os dados necessários
-    // para identificar e selecionar o endereço.
-    return {
-        // Cria um identificador utilizando os dados do OpenStreetMap.
-        // Se não houver identificador, utiliza as próprias coordenadas.
-        id: `${p.osm_type || 'x'}-${p.osm_id || `${lat},${lng}`}`,
-
-        // Informações utilizadas na apresentação da sugestão.
-        titulo,
-        detalhes,
-
-        // Texto completo que poderá ser utilizado no campo de pesquisa.
-        texto: [titulo, p.district, p.city].filter(Boolean).join(', '),
-
-        // Coordenadas utilizadas para posicionar o local no mapa.
-        lat,
-        lng
-    };
-}
-
-
 // Formata distâncias para facilitar a leitura pelo usuário.
 // Valores menores que 1.000 metros são apresentados em metros;
 // valores maiores são convertidos para quilômetros.
@@ -1914,6 +1860,15 @@ export default function MapaABC() {
         destino: null
     });
 
+    // Cache em memória no cliente para respostas instantâneas ao apagar/reabrir termos já buscados.
+    const cacheSugestoesRef = useRef(new Map());
+
+    // Promessas em andamento para resolução de coordenadas após clicar numa sugestão.
+    const resolucaoPendenteRef = useRef({
+        origem: null,
+        destino: null
+    });
+
 
     // ───────────────────────── ESTADOS DA INTERFACE ─────────────────────────
 
@@ -1937,6 +1892,12 @@ export default function MapaABC() {
     const [sugestoes, setSugestoes] = useState({
         origem: [],
         destino: []
+    });
+
+    // Indica se o autocomplete está buscando sugestões para cada campo.
+    const [buscandoSugestoes, setBuscandoSugestoes] = useState({
+        origem: false,
+        destino: false
     });
 
     // Identifica qual campo de pesquisa está aberto no momento.
@@ -2311,48 +2272,49 @@ export default function MapaABC() {
                 }
 
                 // Tenta contornar a zona de risco testando múltiplos quadrantes de fuga
-                // para escapar tanto de zonas do CEMADEN quanto de reportes comunitários.
-                for (const [dLat, dLng] of VETORES_FUGA) {
-                    const fuga = L.latLng(
-                        zona.lat + dLat,
-                        zona.lng + dLng
-                    );
+                // em paralelo para escapar rapidamente de zonas do CEMADEN e reportes comunitários.
+                const tentativas = await Promise.allSettled(
+                    VETORES_FUGA.map(([dLat, dLng]) => {
+                        const fuga = L.latLng(
+                            zona.lat + dLat,
+                            zona.lng + dLng
+                        );
 
-                    try {
-
-                        // Solicita uma nova rota passando pela origem,
-                        // pelo ponto de fuga e pelo destino.
-                        const novas = await rotearViaRouter(
+                        return rotearViaRouter(
                             router,
                             [alvo.inicio, fuga, alvo.fim],
                             { semAlternativas: true }
                         );
+                    })
+                );
 
-                        // Recupera a primeira rota recalculada.
-                        const nova = novas?.[0];
+                const desviosSeguros = [];
 
-                        // Verifica se o novo percurso existe e não atravessa
-                        // nenhuma das zonas de risco cadastradas.
-                        if (
-                            nova &&
-                            !encontrarColisao(nova.coordinates, zonas)
-                        ) {
-                            return {
-                                rota: nova,
-                                desviada: true,
-                                bloqueada: false
-                            };
-                        }
+                for (const res of tentativas) {
+                    if (res.status !== 'fulfilled') continue;
 
-                    } catch (err) {
+                    const nova = res.value?.[0];
 
-                        // Registra no console eventuais erros durante
-                        // o cálculo do desvio.
-                        console.warn(
-                            'Falha ao recalcular o desvio:',
-                            err
-                        );
+                    if (
+                        nova &&
+                        !encontrarColisao(nova.coordinates, zonas)
+                    ) {
+                        desviosSeguros.push(nova);
                     }
+                }
+
+                if (desviosSeguros.length > 0) {
+                    desviosSeguros.sort(
+                        (a, b) =>
+                            (a.summary?.totalTime ?? Infinity) -
+                            (b.summary?.totalTime ?? Infinity)
+                    );
+
+                    return {
+                        rota: desviosSeguros[0],
+                        desviada: true,
+                        bloqueada: false
+                    };
                 }
 
                 // Se não foi possível encontrar um desvio seguro,
@@ -2472,6 +2434,7 @@ export default function MapaABC() {
 
             // Ativa o indicador visual de perigo.
             setEmPerigo(true);
+            setBuscandoRota(false);
 
             return;
         }
@@ -2484,6 +2447,9 @@ export default function MapaABC() {
 
         // Limpa eventuais mensagens de erro anteriores.
         setErroRota('');
+
+        // Encerra o estado de carregamento da pesquisa de rota.
+        setBuscandoRota(false);
 
         // Constrói a primeira rota da lista, que é a mais rápida
         // de acordo com o tempo estimado pelo serviço de roteamento.
@@ -2804,6 +2770,7 @@ export default function MapaABC() {
 
             // Se a tentativa alternativa também falhar,
             // apresenta uma mensagem de erro ao usuário.
+            setBuscandoRota(false);
             setErroRota(
                 'Não foi possível calcular a rota. Tente novamente em instantes.'
             );
@@ -3689,10 +3656,43 @@ export default function MapaABC() {
         });
     }, [rotaAtual]);
 
-    // ───── Autocomplete de endereços (Photon) ─────
+    // ───── Autocomplete de endereços (/api/enderecos: ArcGIS + Nominatim) ─────
+
+    // Resolve coordenadas exatas via endpoint interno (/api/enderecos).
+    const resolverEnderecoApi = useCallback(async ({ texto, magicKey }) => {
+        const params = new URLSearchParams();
+        if (texto) params.set('q', texto);
+        if (magicKey) {
+            params.set('magicKey', magicKey);
+        } else {
+            params.set('resolve', '1');
+        }
+
+        const res = await fetch(`${ENDERECOS_API_URL}?${params}`);
+        if (!res.ok) return null;
+
+        const json = await res.json();
+        return json.item || null;
+    }, []);
 
     // Busca sugestões de endereços conforme o usuário digita.
     const buscarSugestoes = useCallback(async (campo, termo) => {
+        const chave = termo.toLowerCase();
+        const emCache = cacheSugestoesRef.current.get(chave);
+
+        if (emCache) {
+            setSugestoes((prev) => ({
+                ...prev,
+                [campo]: emCache
+            }));
+            setBuscandoSugestoes((prev) => ({
+                ...prev,
+                [campo]: false
+            }));
+            setIdxAtivo(-1);
+            return;
+        }
+
         // Cancela a busca anterior do mesmo campo.
         abortRef.current[campo]?.abort();
 
@@ -3700,37 +3700,36 @@ export default function MapaABC() {
         const controller = new AbortController();
         abortRef.current[campo] = controller;
 
+        setBuscandoSugestoes((prev) => ({
+            ...prev,
+            [campo]: true
+        }));
+
         try {
-            // Prepara os parâmetros enviados para a API Photon.
             const params = new URLSearchParams({
                 q: termo,
-                limit: '5',
-                lat: String(CENTRO_ABC.lat),
-                lon: String(CENTRO_ABC.lng),
-                bbox: BBOX_ABC
+                limit: '5'
             });
 
-            // Faz a consulta à API de busca de lugares.
+            // Faz a consulta ao endpoint interno rápido com cache e fallback.
             const res = await fetch(
-                `${PHOTON_URL}?${params}`,
+                `${ENDERECOS_API_URL}?${params}`,
                 { signal: controller.signal }
             );
 
-            if (!res.ok) throw new Error(`Photon ${res.status}`);
+            if (!res.ok) throw new Error(`Enderecos ${res.status}`);
 
             const json = await res.json();
+            const lista = Array.isArray(json.sugestoes) ? json.sugestoes : [];
 
-            // Utiliza um Set para impedir sugestões duplicadas.
-            const vistos = new Set();
-            const lista = [];
-
-            for (const feature of json.features || []) {
-                const s = formatarSugestao(feature);
-
-                if (vistos.has(s.id)) continue;
-
-                vistos.add(s.id);
-                lista.push(s);
+            if (lista.length > 0) {
+                if (cacheSugestoesRef.current.size >= 100) {
+                    const primeira = cacheSugestoesRef.current.keys().next().value;
+                    if (primeira !== undefined) {
+                        cacheSugestoesRef.current.delete(primeira);
+                    }
+                }
+                cacheSugestoesRef.current.set(chave, lista);
             }
 
             // Atualiza somente a lista do campo que realizou a busca.
@@ -3750,6 +3749,13 @@ export default function MapaABC() {
                     [campo]: []
                 }));
             }
+        } finally {
+            if (abortRef.current[campo] === controller) {
+                setBuscandoSugestoes((prev) => ({
+                    ...prev,
+                    [campo]: false
+                }));
+            }
         }
     }, []);
 
@@ -3758,6 +3764,7 @@ export default function MapaABC() {
         // Salva o texto digitado e limpa a coordenada anterior,
         // pois o novo endereço ainda não foi selecionado.
         setters[campo]({ texto: valor, coord: null });
+        resolucaoPendenteRef.current[campo] = null;
 
         setCampoAberto(campo);
         setIdxAtivo(-1);
@@ -3770,6 +3777,10 @@ export default function MapaABC() {
 
         // Exige uma quantidade mínima de caracteres para pesquisar.
         if (termo.length < MIN_CHARS) {
+            setBuscandoSugestoes((prev) => ({
+                ...prev,
+                [campo]: false
+            }));
             setSugestoes((prev) => ({
                 ...prev,
                 [campo]: []
@@ -3777,7 +3788,26 @@ export default function MapaABC() {
             return;
         }
 
-        // Aguarda um intervalo antes de consultar a API.
+        // Se o termo já está no cache local, exibe imediatamente sem esperar o debounce.
+        const emCache = cacheSugestoesRef.current.get(termo.toLowerCase());
+        if (emCache) {
+            setBuscandoSugestoes((prev) => ({
+                ...prev,
+                [campo]: false
+            }));
+            setSugestoes((prev) => ({
+                ...prev,
+                [campo]: emCache
+            }));
+            return;
+        }
+
+        setBuscandoSugestoes((prev) => ({
+            ...prev,
+            [campo]: true
+        }));
+
+        // Aguarda um intervalo curto antes de consultar a API.
         // Isso evita fazer uma requisição a cada tecla digitada.
         timersRef.current[campo] = setTimeout(
             () => buscarSugestoes(campo, termo),
@@ -3788,12 +3818,16 @@ export default function MapaABC() {
     // Seleciona uma sugestão e registra suas coordenadas.
     // A seleção não calcula a rota automaticamente.
     function selecionarSugestao(campo, s) {
+        clearTimeout(timersRef.current[campo]);
+        abortRef.current[campo]?.abort();
+
+        const temCoord = Number.isFinite(s.lat) && Number.isFinite(s.lng);
+
         setters[campo]({
             texto: s.texto,
-            coord: {
-                lat: s.lat,
-                lng: s.lng
-            }
+            coord: temCoord
+                ? { lat: s.lat, lng: s.lng }
+                : null
         });
 
         // Fecha a lista de sugestões e limpa o estado de seleção.
@@ -3802,12 +3836,49 @@ export default function MapaABC() {
             [campo]: []
         }));
 
+        setBuscandoSugestoes((prev) => ({
+            ...prev,
+            [campo]: false
+        }));
+
         setCampoAberto(null);
         setIdxAtivo(-1);
         setErroRota('');
 
-        // Move o mapa para o endereço selecionado.
-        mapRef.current?.panTo([s.lat, s.lng]);
+        if (temCoord) {
+            resolucaoPendenteRef.current[campo] = null;
+            mapRef.current?.panTo([s.lat, s.lng]);
+            return;
+        }
+
+        // Quando a sugestão vem com magicKey (ArcGIS), resolve a coordenada em segundo plano (~150ms)
+        // para que já esteja pronta quando o usuário clicar em "Pesquisar rota".
+        const promessa = resolverEnderecoApi({
+            texto: s.texto,
+            magicKey: s.magicKey
+        })
+            .then((item) => {
+                if (resolucaoPendenteRef.current[campo] !== promessa) {
+                    return null;
+                }
+                if (!item || !Number.isFinite(item.lat) || !Number.isFinite(item.lng)) {
+                    return null;
+                }
+
+                const coord = { lat: item.lat, lng: item.lng };
+                setters[campo]({
+                    texto: s.texto,
+                    coord
+                });
+                mapRef.current?.panTo([coord.lat, coord.lng]);
+                return coord;
+            })
+            .catch((err) => {
+                console.warn('Falha ao resolver sugestão:', err);
+                return null;
+            });
+
+        resolucaoPendenteRef.current[campo] = promessa;
     }
 
     // ───── Botão "Meu Local" ─────
@@ -3896,6 +3967,7 @@ export default function MapaABC() {
         setErroRota('');
         setEmPerigo(false);
         setCampoAberto(null);
+        setBuscandoRota(true);
 
         rotaRef.current = { inicio, fim };
 
@@ -3949,6 +4021,7 @@ export default function MapaABC() {
             // Publica a rota montada e ajusta o enquadramento do mapa.
             publicarRotaMista(res, coordenadas);
 
+            setBuscandoRota(false);
             entrarNoItinerario(L.latLngBounds(coordenadas));
         } catch (err) {
             // Também ignora erros de solicitações antigas.
@@ -3956,6 +4029,7 @@ export default function MapaABC() {
 
             console.error(err);
 
+            setBuscandoRota(false);
             setRotaAtual(null);
             setErroRota('Não foi possível montar a rota de transporte público.');
         }
@@ -3967,6 +4041,13 @@ export default function MapaABC() {
             return estadoCampo.coord;
         }
 
+        // Se o usuário acabou de clicar numa sugestão com magicKey, aguarda a resolução já em curso.
+        const pendente = resolucaoPendenteRef.current[campo];
+        if (pendente) {
+            const coordResolvida = await pendente;
+            if (coordResolvida) return coordResolvida;
+        }
+
         const termo = estadoCampo.texto.trim();
         if (termo.length < MIN_CHARS) {
             return null;
@@ -3975,29 +4056,32 @@ export default function MapaABC() {
         // Aproveita a primeira sugestão já carregada no dropdown, se existir.
         const primeiraSug = sugestoes[campo]?.[0];
         if (primeiraSug) {
-            const coord = { lat: primeiraSug.lat, lng: primeiraSug.lng };
-            setters[campo]({ texto: primeiraSug.titulo || termo, coord });
-            return coord;
+            if (Number.isFinite(primeiraSug.lat) && Number.isFinite(primeiraSug.lng)) {
+                const coord = { lat: primeiraSug.lat, lng: primeiraSug.lng };
+                setters[campo]({ texto: primeiraSug.texto || termo, coord });
+                return coord;
+            }
+
+            if (primeiraSug.magicKey) {
+                const item = await resolverEnderecoApi({
+                    texto: primeiraSug.texto || termo,
+                    magicKey: primeiraSug.magicKey
+                });
+                if (item && Number.isFinite(item.lat) && Number.isFinite(item.lng)) {
+                    const coord = { lat: item.lat, lng: item.lng };
+                    setters[campo]({ texto: primeiraSug.texto || item.texto || termo, coord });
+                    return coord;
+                }
+            }
         }
 
-        const params = new URLSearchParams({
-            q: termo,
-            limit: '1',
-            lat: String(CENTRO_ABC.lat),
-            lon: String(CENTRO_ABC.lng),
-            bbox: BBOX_ABC
-        });
+        const item = await resolverEnderecoApi({ texto: termo, magicKey: '' });
+        if (!item || !Number.isFinite(item.lat) || !Number.isFinite(item.lng)) {
+            return null;
+        }
 
-        const res = await fetch(`${PHOTON_URL}?${params}`);
-        if (!res.ok) return null;
-
-        const json = await res.json();
-        const f = json.features?.[0];
-        if (!f) return null;
-
-        const s = formatarSugestao(f);
-        const coord = { lat: s.lat, lng: s.lng };
-        setters[campo]({ texto: s.titulo || termo, coord });
+        const coord = { lat: item.lat, lng: item.lng };
+        setters[campo]({ texto: item.texto || item.titulo || termo, coord });
         return coord;
     }
 
@@ -4014,20 +4098,24 @@ export default function MapaABC() {
         if (!coordOrigem || !coordDestino) {
             try {
                 setBuscandoRota(true);
-                if (!coordOrigem) {
-                    coordOrigem = await resolverCoordenadaCampo('origem', origem);
-                }
-                if (!coordDestino) {
-                    coordDestino = await resolverCoordenadaCampo('destino', destino);
-                }
+                // Resolve origem e destino em paralelo para reduzir o tempo pela metade.
+                const [resOrigem, resDestino] = await Promise.all([
+                    coordOrigem
+                        ? Promise.resolve(coordOrigem)
+                        : resolverCoordenadaCampo('origem', origem),
+                    coordDestino
+                        ? Promise.resolve(coordDestino)
+                        : resolverCoordenadaCampo('destino', destino)
+                ]);
+                coordOrigem = resOrigem;
+                coordDestino = resDestino;
             } catch (err) {
                 console.warn('Falha ao geocodificar endereço na pesquisa:', err);
-            } finally {
-                setBuscandoRota(false);
             }
         }
 
         if (!coordOrigem || !coordDestino) {
+            setBuscandoRota(false);
             setErroRota(
                 'Defina origem e destino (use as sugestões ou "Meu local") e clique em Pesquisar.'
             );
@@ -4035,6 +4123,7 @@ export default function MapaABC() {
         }
 
         // Converte as coordenadas salvas em objetos LatLng do Leaflet.
+        // Mantém buscandoRota ativo até processarRotas ou routingerror concluir.
         calcular(
             L.latLng(coordOrigem.lat, coordOrigem.lng),
             L.latLng(coordDestino.lat, coordDestino.lng)
@@ -4124,6 +4213,13 @@ export default function MapaABC() {
             origem: [],
             destino: []
         });
+
+        setBuscandoSugestoes({
+            origem: false,
+            destino: false
+        });
+        resolucaoPendenteRef.current = { origem: null, destino: null };
+        setBuscandoRota(false);
 
         setRotaAtual(null);
         setProgresso(null);
@@ -4631,9 +4727,10 @@ export default function MapaABC() {
     // O mesmo componente é utilizado tanto para origem quanto para destino.
     function renderCampo(campo, estado, placeholder, acaoExtra) {
         const lista = sugestoes[campo];
+        const carregandoCampo = buscandoSugestoes[campo];
 
-        // Verifica se as sugestões daquele campo devem aparecer.
-        const mostrar = campoAberto === campo && lista.length > 0;
+        // Verifica se as sugestões ou o indicador de busca daquele campo devem aparecer.
+        const mostrar = campoAberto === campo && (lista.length > 0 || carregandoCampo);
 
         return (
             <div className="mabc-campo">
@@ -4659,34 +4756,43 @@ export default function MapaABC() {
                 {/* Lista suspensa com as sugestões encontradas pela API. */}
                 {mostrar && (
                     <ul className="mabc-dropdown" role="listbox">
-                        {lista.map((s, i) => (
+                        {carregandoCampo && lista.length === 0 ? (
                             <li
-                                key={`${s.id}-${i}`}
-                                role="option"
-                                aria-selected={i === idxAtivo}
-                                className={`mabc-item${i === idxAtivo ? ' ativo' : ''}`}
-                                // Evita perder o foco do input antes de selecionar a sugestão.
+                                className="mabc-item-status"
                                 onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => selecionarSugestao(campo, s)}
-                                onMouseEnter={() => setIdxAtivo(i)}
                             >
-                                <span className="mabc-item-icone">
-                                    <Icone nome="pin" size={18} />
-                                </span>
-
-                                <span className="mabc-item-textos">
-                                    <span className="mabc-item-titulo">
-                                        {s.titulo}
+                                Buscando endereços…
+                            </li>
+                        ) : (
+                            lista.map((s, i) => (
+                                <li
+                                    key={`${s.id}-${i}`}
+                                    role="option"
+                                    aria-selected={i === idxAtivo}
+                                    className={`mabc-item${i === idxAtivo ? ' ativo' : ''}`}
+                                    // Evita perder o foco do input antes de selecionar a sugestão.
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => selecionarSugestao(campo, s)}
+                                    onMouseEnter={() => setIdxAtivo(i)}
+                                >
+                                    <span className="mabc-item-icone">
+                                        <Icone nome="pin" size={18} />
                                     </span>
 
-                                    {s.detalhes && (
-                                        <span className="mabc-item-detalhes">
-                                            {s.detalhes}
+                                    <span className="mabc-item-textos">
+                                        <span className="mabc-item-titulo">
+                                            {s.titulo}
                                         </span>
-                                    )}
-                                </span>
-                            </li>
-                        ))}
+
+                                        {s.detalhes && (
+                                            <span className="mabc-item-detalhes">
+                                                {s.detalhes}
+                                            </span>
+                                        )}
+                                    </span>
+                                </li>
+                            ))
+                        )}
                     </ul>
                 )}
             </div>
@@ -5948,6 +6054,14 @@ const CSS = `
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+/* Indicador discreto de busca em andamento dentro do dropdown. */
+.mabc-item-status {
+    padding: 10px 12px;
+    font-size: 13px;
+    color: var(--mc-texto-2);
+    text-align: center;
 }
 
 /* ───── Avisos e mensagens ───── */
